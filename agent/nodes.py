@@ -11,14 +11,21 @@ Implemented:
   - framework_retrieval_node: pulls relevant excerpts from the authored
     framework corpus (book failure patterns + ControlGap), grounded in
     the specific vendor/use case/buyer context. Runs on both paths above.
+  - incident_retrieval_node: matches real precedents from the AI Incident
+    Database (incident-corpus namespace) to the use case.
   - synthesis_node: turns research_notes + framework_context into six
     scored PatternResult entries (one DeepSeek call per dimension) and
-    assembles a PlatformRiskReport. evidence_review, reality_check,
-    disqualifiers, red_flags, and fix_first are still placeholders,
-    see synthesis_node's docstring for why those are scoped separately.
+    assembles a PlatformRiskReport. If all six fall back, no report.
+  - finalize_report_node: evidence_review, reality_check, disqualifiers,
+    red_flags and fix_first, looking across all six dimensions at once.
+  - recommendation_node: alternatives on a bad enough verdict.
+
+Any step that fails or comes back empty adds a plain-language reason to
+degraded_reasons; the report carries them as degraded / degraded_reasons.
 """
 
 import json
+import logging
 import os
 import re
 import uuid
@@ -34,6 +41,8 @@ from rag.retrieval import retrieve_framework_context, retrieve_incident_matches
 from tools.web_search import web_search
 from tools.compliance_search import compliance_search
 from tools.firmographic import firmographic_search
+
+logger = logging.getLogger(__name__)
 
 WATCHLIST_PROCESSED_DIR = "data/watchlist/processed"
 
@@ -318,7 +327,18 @@ def framework_retrieval_node(state: GraphState) -> dict:
         f"Buyer context: {state['buyer_context']}."
     )
     context = retrieve_framework_context(query, top_k=4)
+    if not context:
+        return {
+            "framework_context": "",
+            "degraded_reasons": [
+                "Framework grounding was unavailable for this run (the retrieval step "
+                "failed or returned nothing), so the dimensions were scored without "
+                "the authored risk framework."
+            ],
+        }
     return {"framework_context": context}
+
+
 def incident_retrieval_node(state: GraphState) -> dict:
     """
     Retrieves real precedents from the AI Incident Database, matched by
@@ -339,7 +359,13 @@ def incident_retrieval_node(state: GraphState) -> dict:
     matches = retrieve_incident_matches(query, top_k=2)
 
     if not matches:
-        return {"incident_matches": []}
+        return {
+            "incident_matches": [],
+            "degraded_reasons": [
+                "AI Incident Database evidence was unavailable for this run (the "
+                "retrieval step failed or returned nothing)."
+            ],
+        }
 
     # Feed matches into Incident History's research notes, tagged the same
     # way live_research_node and watchlist_check_node tag their notes, so
@@ -387,6 +413,20 @@ _FALLBACK_PATTERN = {
               "dimension as unverified, not as a clean pass.",
     "confidence": "no signal found",
 }
+
+# Internal marker on a fallback result, so callers can tell a real failure
+# from an honest "no signal found" answer by the model. Never reaches the
+# report: _pop_fallback removes it before schema validation.
+_FALLBACK_KEY = "_fallback"
+
+
+def _fallback_pattern() -> dict:
+    return {**_FALLBACK_PATTERN, _FALLBACK_KEY: True}
+
+
+def _pop_fallback(pattern: dict) -> bool:
+    """Removes the internal fallback marker; True if the pattern was one."""
+    return bool(pattern.pop(_FALLBACK_KEY, False))
 
 
 def _find_notes_for_dimension(research_notes: list[str], dimension_name: str) -> str:
@@ -476,12 +516,12 @@ def _score_dimension(
         ):
             return parsed
 
-        print(f"synthesis: '{dimension_name}' response failed shape validation: {parsed}")
-        return dict(_FALLBACK_PATTERN)
+        logger.warning("synthesis: '%s' response failed shape validation: %s", dimension_name, parsed)
+        return _fallback_pattern()
 
-    except Exception as e:
-        print(f"synthesis: '{dimension_name}' LLM call failed: {e}")
-        return dict(_FALLBACK_PATTERN)
+    except Exception:
+        logger.exception("synthesis: '%s' LLM call failed", dimension_name)
+        return _fallback_pattern()
 
 
 def _compute_verdict(patterns: list[dict]) -> tuple[str, str]:
@@ -557,6 +597,25 @@ def synthesis_node(state: GraphState) -> dict:
     with ThreadPoolExecutor(max_workers=len(PLATFORM_RISK_DIMENSIONS)) as executor:
         patterns = list(executor.map(_score, PLATFORM_RISK_DIMENSIONS))
 
+    fallbacks = sum(1 for p in patterns if _pop_fallback(p))
+    if fallbacks == len(PLATFORM_RISK_DIMENSIONS):
+        # Nothing was actually scored. Building a report from six fallbacks
+        # would read as a confident "High risk" verdict, so produce none:
+        # the graph ends here and the API answers 503.
+        logger.error(
+            "synthesis_node: all %d dimensions fell back (model calls failed); no report produced",
+            fallbacks,
+        )
+        return {"dimension_fallbacks": fallbacks, "report": {}, "ready_to_report": False}
+
+    new_reasons = []
+    if fallbacks:
+        new_reasons.append(
+            f"{fallbacks} of {len(PLATFORM_RISK_DIMENSIONS)} dimensions could not be scored "
+            "(the model call failed); they show as Risk with no signal found."
+        )
+    degraded_reasons = list(state.get("degraded_reasons", [])) + new_reasons
+
     verdict, verdict_tone = _compute_verdict(patterns)
 
     report_dict = {
@@ -578,6 +637,8 @@ def synthesis_node(state: GraphState) -> dict:
             "question": "Not yet implemented",
         },
         "incident_matches": state.get("incident_matches", []),
+        "degraded": bool(degraded_reasons),
+        "degraded_reasons": degraded_reasons,
     }
 
     # Validate against the real schema before handing it back. If this
@@ -587,15 +648,16 @@ def synthesis_node(state: GraphState) -> dict:
     # DeepSeek-scored dimensions over one field.
     try:
         validated = PlatformRiskReport(**report_dict)
-    except Exception as e:
-        print(f"synthesis_node: report failed schema validation ({e}); "
-              f"falling back to a safe verdict_tone")
+    except Exception:
+        logger.exception("synthesis_node: report failed schema validation; falling back to a safe verdict_tone")
         report_dict["verdict_tone"] = "warn"
         validated = PlatformRiskReport(**report_dict)
 
     return {
         "report": validated.model_dump(),
         "ready_to_report": True,
+        "dimension_fallbacks": fallbacks,
+        "degraded_reasons": new_reasons,
     }
 
 
@@ -698,7 +760,7 @@ def finalize_report_node(state: GraphState) -> dict:
     """
     report = state.get("report")
     if not report:
-        print("finalize_report_node: no report in state to finalize, skipping")
+        logger.info("finalize_report_node: no report in state to finalize, skipping")
         return {}
 
     research_notes = state.get("research_notes", [])
@@ -768,9 +830,20 @@ def finalize_report_node(state: GraphState) -> dict:
         validated = PlatformRiskReport(**updated_report)
         return {"report": validated.model_dump()}
 
-    except Exception as e:
-        print(f"finalize_report_node failed, keeping placeholder sections: {e}")
-        return {}
+    except Exception:
+        logger.exception("finalize_report_node failed, keeping placeholder sections")
+        reason = (
+            "The closing sections (evidence review, reality check, disqualifiers, "
+            "red flags, fix first) could not be generated for this run."
+        )
+        return {
+            "report": {
+                **report,
+                "degraded": True,
+                "degraded_reasons": list(report.get("degraded_reasons", [])) + [reason],
+            },
+            "degraded_reasons": [reason],
+        }
 
 
 # ---- Recommendations: alternative vendors when the verdict is bad enough ----
@@ -875,8 +948,8 @@ def _pick_alternative_vendors(vendor_name: str, use_case: str, buyer_context: st
                 break
         return valid
 
-    except Exception as e:
-        print(f"_pick_alternative_vendors failed, skipping alternatives: {e}")
+    except Exception:
+        logger.exception("_pick_alternative_vendors failed, skipping alternatives")
         return []
 
 
@@ -899,15 +972,21 @@ def _score_alternative(
     to the rejected vendor's."""
     path = os.path.join(WATCHLIST_PROCESSED_DIR, f"{slug}.json")
     if not os.path.exists(path):
-        print(f"_score_alternative: no processed data for '{slug}', skipping")
+        logger.warning("_score_alternative: no processed data for '%s', skipping", slug)
         return None
 
     try:
         with open(path, "r", encoding="utf-8") as f:
             cached = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        print(f"_score_alternative: cache unreadable for '{slug}' ({e}), skipping")
+    except (json.JSONDecodeError, OSError):
+        logger.exception("_score_alternative: cache unreadable for '%s', skipping", slug)
         return None
+
+    # Same staleness rule as watchlist_check_node. A stale alternative is
+    # still scored (there is no live research on this path), but marked, so
+    # the report says the comparison rests on old data.
+    last_updated = cached.get("last_updated")
+    stale = _is_stale(last_updated)
 
     dimensions = cached.get("dimensions", {})
     patterns = []
@@ -922,6 +1001,7 @@ def _score_alternative(
             dimension_notes=dimension_notes,
             framework_context=framework_context,
         )
+        _pop_fallback(scored)
         patterns.append({"name": dimension_name, **scored})
 
     verdict, verdict_tone = _compute_verdict(patterns)
@@ -931,6 +1011,8 @@ def _score_alternative(
         "verdict": verdict,
         "verdict_tone": verdict_tone,
         "patterns": patterns,
+        "stale": stale,
+        "data_last_updated": last_updated,
     }
 
 
@@ -1052,8 +1134,8 @@ def _generate_alternative_reasons(
             result[name] = reason if isinstance(reason, str) and reason.strip() else fallback[name]
         return result
 
-    except Exception as e:
-        print(f"_generate_alternative_reasons failed, using templated fallback: {e}")
+    except Exception:
+        logger.exception("_generate_alternative_reasons failed, using templated fallback")
         return fallback
 
 
@@ -1123,6 +1205,6 @@ def recommendation_node(state: GraphState) -> dict:
         updated_report = {**report, "alternatives": scored_alternatives}
         validated = PlatformRiskReport(**updated_report)
         return {"report": validated.model_dump()}
-    except Exception as e:
-        print(f"recommendation_node: failed to attach alternatives ({e}), keeping report without them")
+    except Exception:
+        logger.exception("recommendation_node: failed to attach alternatives, keeping report without them")
         return {}

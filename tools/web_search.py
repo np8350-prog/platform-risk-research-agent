@@ -8,11 +8,14 @@ A failed search returns an empty list with an error note instead of
 crashing the graph.
 """
 
+import logging
 import os
 from tavily import TavilyClient
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 _client: TavilyClient | None = None
 
@@ -47,6 +50,6 @@ def web_search(query: str, max_results: int = 5) -> list[dict]:
             }
             for r in results
         ]
-    except Exception as e:
-        print(f"[web_search] error for query '{query}': {e}")
+    except Exception:
+        logger.exception("[web_search] error for query '%s'", query)
         return []

@@ -29,6 +29,17 @@ class GraphState(TypedDict):
     framework_context: str    # relevant excerpts from your book / ControlGap
     incident_matches: list[dict]  # real precedents from the AI Incident Database
 
+    # ---- Honesty about a weakened run ----
+    # Each node appends a plain-language reason when a step it depends on
+    # failed or came back empty (e.g. embeddings down, so no framework
+    # grounding). Copied onto the report as degraded / degraded_reasons.
+    degraded_reasons: Annotated[list[str], operator.add]
+    # How many of the six dimensions fell back because the model call
+    # failed or returned unparseable output. An honest "no signal found"
+    # answer from the model does not count. Six means nothing was scored:
+    # the graph stops and the API returns 503 instead of a report.
+    dimension_fallbacks: int
+
     # ---- Set by watchlist_check_node, read by the graph's routing edge ----
     # True only on a fresh watchlist hit. Lets the graph skip straight to
     # synthesis instead of running the live ReAct tool loop.
@@ -91,6 +102,9 @@ class IncidentMatch(BaseModel):
     computed deterministically from the similarity score, never guessed
     by an LLM, this is separate from the Incident History dimension's
     own LLM-judged confidence."""
+    incident_id: Optional[str] = None
+    url: Optional[str] = None   # https://incidentdatabase.ai/cite/<incident_id>
+    title: Optional[str] = None
     text: str
     sector: str
     harm_domain: str
@@ -125,6 +139,11 @@ class VendorAlternative(BaseModel):
     patterns: list[PatternResult]
     comparison: list[PatternDiff] = Field(default_factory=list)
     why_suggested: str
+    # Alternatives are scored from cached watchlist research. stale is True
+    # when that research is older than the watchlist staleness limit (or
+    # undated), so the buyer knows the comparison rests on old data.
+    stale: bool = False
+    data_last_updated: Optional[str] = None
 
 
 class PlatformRiskReport(BaseModel):
@@ -149,6 +168,11 @@ class PlatformRiskReport(BaseModel):
     # (Elevated risk or worse, or any disqualifier present). Empty list for
     # a clean report; nothing else about the report format changes.
     alternatives: list[VendorAlternative] = Field(default_factory=list)
+    # True when the run completed but something it relies on failed or came
+    # back empty (framework grounding, incident evidence, some dimensions,
+    # the closing sections). degraded_reasons says what, in plain language.
+    degraded: bool = False
+    degraded_reasons: list[str] = Field(default_factory=list)
 
 
 # The six dimensions this agent scores, in the fixed order they must

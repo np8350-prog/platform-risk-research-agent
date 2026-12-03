@@ -4,12 +4,16 @@ LangGraph wiring for the platform risk research agent.
 Current shape:
 
     watchlist_check (entry)
-        -> used_cached_watchlist=True  -> framework_retrieval -> synthesis -> finalize_report -> recommendation -> END
-        -> used_cached_watchlist=False -> live_research -> framework_retrieval -> synthesis -> finalize_report -> recommendation -> END
+        -> used_cached_watchlist=True  -> framework_retrieval -> incident_retrieval -> synthesis -> ...
+        -> used_cached_watchlist=False -> live_research -> framework_retrieval -> incident_retrieval -> synthesis -> ...
 
-framework_retrieval runs on both paths, right before synthesis, since it
-depends only on vendor/use_case/buyer_context, not on where the research
-notes came from.
+    synthesis
+        -> all six dimensions fell back -> END (no report; the API answers 503)
+        -> otherwise                    -> finalize_report -> recommendation -> END
+
+framework_retrieval and incident_retrieval run on both paths, right before
+synthesis, since they depend only on vendor/use_case/buyer_context, not on
+where the research notes came from.
 
 synthesis scores the six dimensions (one DeepSeek call each). finalize_report
 looks across all six at once to fill in evidence_review, reality_check,
@@ -22,7 +26,7 @@ mildly-flagged report it's a no-op, no extra API calls.
 
 from langgraph.graph import StateGraph, END
 
-from agent.state import GraphState
+from agent.state import GraphState, PLATFORM_RISK_DIMENSIONS
 from agent.nodes import (
     watchlist_check_node,
     live_research_node,
@@ -39,6 +43,15 @@ def _route_after_watchlist_check(state: GraphState) -> str:
     if state.get("used_cached_watchlist"):
         return "framework_retrieval"
     return "live_research"
+
+
+def _route_after_synthesis(state: GraphState) -> str:
+    """Conditional edge: if no dimension could be scored (every model call
+    failed), stop. finalize_report and recommendation would only fail the
+    same way and spend more calls."""
+    if state.get("dimension_fallbacks", 0) >= len(PLATFORM_RISK_DIMENSIONS):
+        return "end"
+    return "finalize_report"
 
 
 def build_graph():
@@ -66,7 +79,11 @@ def build_graph():
     graph.add_edge("live_research", "framework_retrieval")
     graph.add_edge("framework_retrieval", "incident_retrieval")
     graph.add_edge("incident_retrieval", "synthesis")
-    graph.add_edge("synthesis", "finalize_report")
+    graph.add_conditional_edges(
+        "synthesis",
+        _route_after_synthesis,
+        {"finalize_report": "finalize_report", "end": END},
+    )
     graph.add_edge("finalize_report", "recommendation")
     graph.add_edge("recommendation", END)
 
