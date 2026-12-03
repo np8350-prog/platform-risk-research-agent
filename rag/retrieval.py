@@ -8,6 +8,8 @@ exactly, or writes fail silently at insert time. Locked here as a
 constant so it's never guessed at in two different places.
 """
 
+import csv
+import logging
 import os
 import time
 from pinecone import Pinecone, ServerlessSpec
@@ -17,6 +19,8 @@ from dotenv import load_dotenv
 from agent.gateway import GATEWAY_ROUTING
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL = "openai/text-embedding-3-small"
 EMBEDDING_DIMENSIONS = 1536
@@ -110,7 +114,7 @@ def _embed_batch(texts: list[str], max_retries: int = 4) -> list[list[float]]:
             if attempt == max_retries - 1:
                 raise
             wait = 5 * (2 ** attempt)
-            print(f"Rate limited, retrying in {wait}s (attempt {attempt + 1}/{max_retries})...")
+            logger.warning("Rate limited, retrying in %ss (attempt %d/%d)", wait, attempt + 1, max_retries)
             time.sleep(wait)
 
 
@@ -181,12 +185,31 @@ def retrieve_framework_context(query: str, top_k: int = 4) -> str:
 
         return "\n\n".join(chunks)
 
-    except Exception as e:
-        print(f"retrieve_framework_context failed, continuing without framework grounding: {e}")
+    except Exception:
+        logger.exception("retrieve_framework_context failed, continuing without framework grounding")
         return ""
 
 INCIDENT_NAMESPACE = "incident-corpus"
 INCIDENT_CSV_PATH = "rag/corpus_incidents/aiid_dashboard_source.csv"
+AIID_CITE_URL = "https://incidentdatabase.ai/cite/{incident_id}"
+
+_incident_titles: dict[str, str] | None = None
+
+
+def _incident_title(incident_id: str) -> str:
+    """Title for an incident ID, read from the same CSV the corpus was built
+    from (loaded once). Vectors already ingested carry the title only inside
+    their combined text, so this avoids re-ingesting incident-corpus."""
+    global _incident_titles
+    if _incident_titles is None:
+        _incident_titles = {}
+        try:
+            with open(INCIDENT_CSV_PATH, "r", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    _incident_titles[row.get("Incident ID", "")] = row.get("title", "").strip()
+        except OSError:
+            logger.exception("Could not read %s for incident titles", INCIDENT_CSV_PATH)
+    return _incident_titles.get(incident_id, "")
 
 
 def _row_to_incident_text(row: dict) -> str:
@@ -211,15 +234,13 @@ def ingest_incident_corpus(csv_path: str = INCIDENT_CSV_PATH, batch_size: int = 
     the same platform-risk-corpus index. Run once, or whenever the CSV is
     refreshed, not on every graph run, same pattern as ingest_corpus.
     """
-    import csv as csv_module
-
     ensure_index_exists()
     pc = _get_pinecone()
     index = pc.Index(INDEX_NAME)
 
     rows = []
     with open(csv_path, "r", encoding="utf-8") as f:
-        reader = csv_module.DictReader(f)
+        reader = csv.DictReader(f)
         for row in reader:
             text = _row_to_incident_text(row)
             if text:
@@ -301,7 +322,14 @@ def retrieve_incident_matches(query: str, top_k: int = 2) -> list[dict]:
             text = metadata.get("text", "")
             if not text:
                 continue
+            # Vector IDs are "incident-<AIID incident id>" (see ingest above).
+            vector_id = str(match.get("id", ""))
+            incident_id = vector_id.removeprefix("incident-") or None
+            title = (_incident_title(incident_id) if incident_id else "") or text.split(". ")[0]
             matches.append({
+                "incident_id": incident_id,
+                "url": AIID_CITE_URL.format(incident_id=incident_id) if incident_id else None,
+                "title": title,
                 "text": text,
                 "sector": metadata.get("sector", ""),
                 "harm_domain": metadata.get("harm_domain", ""),
@@ -312,6 +340,6 @@ def retrieve_incident_matches(query: str, top_k: int = 2) -> list[dict]:
 
         return matches
 
-    except Exception as e:
-        print(f"retrieve_incident_matches failed, continuing without incident grounding: {e}")
+    except Exception:
+        logger.exception("retrieve_incident_matches failed, continuing without incident grounding")
         return []

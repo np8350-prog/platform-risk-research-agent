@@ -3,10 +3,20 @@ API layer so the UI can trigger the agent, persist its reports, and
 reload them later.
 
 Endpoints:
-  POST /api/report          run the agent and return the result
-  GET  /api/reports         list locally saved reports (local dev only)
-  GET  /api/reports/{id}    fetch one locally saved report (local dev only)
-  GET  /api/health          liveness check
+  POST /api/report          run the agent and return the result    (x-api-key)
+  GET  /api/reports         list locally saved reports (local dev)  (x-api-key)
+  GET  /api/reports/{id}    fetch one locally saved report          (x-api-key)
+  GET  /api/health          liveness check                          (open)
+
+Auth: every endpoint except /api/health needs an x-api-key header equal to
+PLATFORM_RISK_API_KEY. On Railway a missing PLATFORM_RISK_API_KEY refuses
+those calls (503, fails closed). On a local machine with it unset, calls are
+allowed with a warning, so ui/index.html and the test scripts keep working.
+
+CORS: browsers may call this only from the origins in CORS_ALLOWED_ORIGINS
+(default: the Groundwork Vercel domain) or a *-nelly15.vercel.app alias;
+locally also file:// pages and localhost. Groundwork calls this from its
+server, where CORS does not apply; the API key is the real protection.
 
 Groundwork (the production caller) stores its own copy of every report in
 Vercel Blob with 12-month retention and never reads reports/. So by
@@ -25,7 +35,10 @@ Then open ui/index.html in a browser (it calls this on localhost:8000).
 """
 
 import json
+import logging
 import os
+import re
+import secrets
 import time
 import uuid
 from datetime import datetime
@@ -34,6 +47,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("platform_risk.api")
+
 ON_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID"))
 
 # Must run before LangGraph/LangChain are imported: they read these at import.
@@ -41,23 +60,51 @@ if ON_RAILWAY or os.getenv("ENABLE_LANGSMITH_TRACING") != "true":
     for _key in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING"):
         os.environ[_key] = "false"
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from agent.graph import build_graph
+from agent.state import PLATFORM_RISK_DIMENSIONS
 
 app = FastAPI(title="Platform Risk Research Agent API")
 
-# Wide open for local dev — the UI is a static HTML file opened directly
-# in a browser, not served from this same origin, so CORS has to allow it.
-# Tighten this before deploying anywhere real.
+DEFAULT_CORS_ORIGINS = ["https://groundwork-teal-omega.vercel.app"]
+# Vercel's per-deployment and branch aliases for the Groundwork project.
+CORS_ORIGIN_REGEX = r"https://[a-z0-9-]+-nelly15\.vercel\.app"
+# Local only: ui/index.html opened from disk sends Origin "null".
+LOCAL_CORS_ORIGIN_REGEX = r"http://(localhost|127\.0\.0\.1)(:\d+)?"
+
+
+def _cors_origins() -> list[str]:
+    raw = os.getenv("CORS_ALLOWED_ORIGINS", "")
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()] or list(DEFAULT_CORS_ORIGINS)
+    if not ON_RAILWAY:
+        origins.append("null")
+    return origins
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins(),
+    allow_origin_regex=CORS_ORIGIN_REGEX if ON_RAILWAY else f"{CORS_ORIGIN_REGEX}|{LOCAL_CORS_ORIGIN_REGEX}",
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "x-api-key"],
 )
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    """x-api-key must equal PLATFORM_RISK_API_KEY. Fails closed on Railway
+    when the key isn't configured; open (with a warning) on a local machine."""
+    expected = os.getenv("PLATFORM_RISK_API_KEY", "")
+    if not expected:
+        if ON_RAILWAY:
+            logger.error("PLATFORM_RISK_API_KEY is not set on Railway; refusing the request")
+            raise HTTPException(status_code=503, detail="Platform Risk service is not configured.")
+        logger.warning("PLATFORM_RISK_API_KEY is not set; allowing the request (local only)")
+        return
+    if not x_api_key or not secrets.compare_digest(x_api_key, expected):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key.")
 
 _graph = build_graph()
 
@@ -78,7 +125,7 @@ def _purge_old_reports() -> None:
             try:
                 os.remove(path)
             except OSError as e:
-                print(f"Could not delete expired report {fname}: {e}")
+                logger.warning("Could not delete expired report %s: %s", fname, e)
 
 
 _purge_old_reports()
@@ -113,7 +160,7 @@ def _save_report(vendor_name: str, use_case: str, buyer_context: str, payload: d
     return report_id
 
 
-@app.post("/api/report")
+@app.post("/api/report", dependencies=[Depends(require_api_key)])
 def create_report(req: ReportRequest):
     if not req.vendor_name.strip():
         raise HTTPException(status_code=400, detail="vendor_name is required")
@@ -128,15 +175,27 @@ def create_report(req: ReportRequest):
         "buyer_context": buyer_context,
         "research_notes": [],
         "tool_calls_made": [],
+        "degraded_reasons": [],
+        "dimension_fallbacks": 0,
     }
 
     try:
         result = _graph.invoke(initial_state)
-    except Exception as e:
+    except Exception:
         # A failure here means something upstream broke in a way none of
-        # the node-level fallbacks caught — surface it plainly rather than
-        # returning a fake report.
-        raise HTTPException(status_code=500, detail=f"Agent run failed: {e}")
+        # the node-level fallbacks caught. Log the real exception; the
+        # caller (and the person behind it) gets a plain message.
+        logger.exception("Agent run failed for vendor '%s'", vendor_name)
+        raise HTTPException(status_code=500, detail="Platform Risk agent run failed. Try again later.")
+
+    if result.get("dimension_fallbacks", 0) >= len(PLATFORM_RISK_DIMENSIONS) or not result.get("report"):
+        # Every dimension's model call failed. A report built from six
+        # fallbacks would read as a confident "High risk", so send none.
+        logger.error("No dimension could be scored for vendor '%s'; returning 503", vendor_name)
+        raise HTTPException(
+            status_code=503,
+            detail="Platform Risk could not score any dimension, so no report was produced. Try again later.",
+        )
 
     payload = {
         "report": result.get("report"),
@@ -157,13 +216,13 @@ def create_report(req: ReportRequest):
         # Saving is a nice-to-have, not the point of the run — if the disk
         # write fails, the person still gets their report back, just a
         # warning that it wasn't persisted.
-        print(f"Failed to save report to {REPORTS_DIR}/: {e}")
+        logger.warning("Failed to save report to %s/: %s", REPORTS_DIR, e)
         payload["saved"] = False
 
     return payload
 
 
-@app.get("/api/reports")
+@app.get("/api/reports", dependencies=[Depends(require_api_key)])
 def list_reports():
     """Metadata only — id, vendor, verdict, timestamp — so the UI can
     render a picklist without loading every report's full body."""
@@ -188,15 +247,19 @@ def list_reports():
                 "has_alternatives": bool(record["report"].get("alternatives")),
             })
         except (json.JSONDecodeError, KeyError, OSError) as e:
-            print(f"Skipping unreadable report file {fname}: {e}")
+            logger.warning("Skipping unreadable report file %s: %s", fname, e)
             continue
 
     summaries.sort(key=lambda r: r["saved_at"], reverse=True)
     return summaries
 
 
-@app.get("/api/reports/{report_id}")
+@app.get("/api/reports/{report_id}", dependencies=[Depends(require_api_key)])
 def get_report(report_id: str):
+    # Report ids are UUIDs; refuse anything else so the id can't reach
+    # outside reports/.
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", report_id):
+        raise HTTPException(status_code=404, detail="Report not found")
     path = os.path.join(REPORTS_DIR, f"{report_id}.json")
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="Report not found")

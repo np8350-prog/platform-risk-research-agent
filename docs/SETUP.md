@@ -19,14 +19,15 @@ pip install -r requirements.txt --break-system-packages
 
 ## 2. API keys
 
-Three keys are required. None of them are a direct OpenAI account, that
+Three keys are required everywhere, plus `PLATFORM_RISK_API_KEY` on Railway. None of them are a direct OpenAI account, that
 dependency was removed early in the project specifically to avoid it.
 
 | Variable | Where to get it | Used for |
 |---|---|---|
 | `AI_GATEWAY_API_KEY` | vercel.com, AI Gateway tab | Reasoning calls (routed to DeepSeek) and corpus embeddings (routed to OpenAI's embedding model), both through the same Gateway |
 | `SEARCH_API_KEY` | tavily.com | Live vendor research when a vendor isn't on the watchlist |
-| `PINECONE_API_KEY` | pinecone.io | Vector store for the authored risk framework corpus |
+| `PINECONE_API_KEY` | pinecone.io | Vector store for the authored risk framework corpus and the AI Incident Database |
+| `PLATFORM_RISK_API_KEY` | you choose it (e.g. `openssl rand -hex 32`) | Shared secret callers send as `x-api-key`. Required on Railway; optional locally (unset = open, with a warning). Groundwork needs the same value. |
 
 Copy the template and fill it in:
 ```bash
