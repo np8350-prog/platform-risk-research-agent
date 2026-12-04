@@ -11,8 +11,10 @@ decisions, generative output, or algorithmic scoring of people.
 
 EU AI ACT — RISK TIERS
 
-Regulation (EU) 2024/1689, in force since February 2025, phasing in through
-2027. Every AI system placed on the EU market falls into one of four risk
+Regulation (EU) 2024/1689, in force since 1 August 2024. Its obligations
+apply in stages: the prohibited practices from 2 February 2025, the rest
+later. Check the current application date for high-risk obligations before
+relying on it. Every AI system placed on the EU market falls into one of four risk
 tiers. The tier determines the compliance burden, not the vendor's own
 description of their product.
 
@@ -50,10 +52,19 @@ Classification test for scoring a vendor:
    risk, requires a transparency check only.
 4. None of the above: minimal risk, no specific EU AI Act obligation.
 
-Penalties for non-compliance scale up to EUR 35 million or 7% of global
-annual turnover, whichever is higher. This is meaningfully steeper than
-GDPR penalties, worth flagging when a vendor's use case lands in the
-high-risk tier.
+Penalties (Article 99) depend on which rule is broken; the tiers are not
+interchangeable.
+- Prohibited practices (Article 5): up to EUR 35 million or 7% of worldwide
+  annual turnover, whichever is higher (Article 99(3)).
+- Other obligations, including the high-risk obligations of providers and
+  deployers: up to EUR 15 million or 3%, whichever is higher (Article 99(4)).
+- Incorrect or misleading information to notified bodies or authorities: up
+  to EUR 7.5 million or 1%, whichever is higher (Article 99(5)).
+
+For SMEs and start-ups, each cap is the lower of the two amounts (Article
+99(6)). A gap in an Annex III high-risk case falls under Article 99(4), not
+99(3). When a report names a fine, it names the tier and the article; if the
+tier is unclear, it describes the exposure without a figure.
 
 ---
 
